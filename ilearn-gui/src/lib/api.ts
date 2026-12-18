@@ -1,5 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
-
 export interface User {
   id: string;
   username: string;
@@ -100,28 +98,79 @@ export interface UpdateInfo {
   publishedAt?: string | null;
 }
 
+async function responseError(resp: Response): Promise<string> {
+  const text = await resp.text().catch(() => "");
+  if (text) {
+    try {
+      const data = JSON.parse(text) as { error?: unknown };
+      if (typeof data.error === "string" && data.error) return data.error;
+    } catch {
+      /* not JSON */
+    }
+    return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  }
+  return `HTTP ${resp.status}`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let resp: Response;
+  try {
+    resp = await fetch(path, { cache: "no-store", ...init });
+  } catch (e) {
+    throw new Error(`无法连接本地服务：${errorText(e)}`);
+  }
+  if (!resp.ok) throw new Error(await responseError(resp));
+
+  const text = await resp.text();
+  if (!text) return undefined as T;
+  const contentType = resp.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    return JSON.parse(text) as T;
+  }
+  return text as T;
+}
+
+function jsonBody(method: "POST", body?: unknown): RequestInit {
+  if (body === undefined) return { method };
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+function query(params: Record<string, string>): string {
+  const search = new URLSearchParams(params);
+  return `?${search.toString()}`;
+}
+
 export const api = {
-  getProxyBase: () => invoke<string>("get_proxy_base"),
-  appVersion: () => invoke<string>("app_version"),
-  checkUpdate: () => invoke<UpdateInfo>("check_update"),
-  loadSession: () => invoke<User | null>("load_session"),
-  startQr: () => invoke<QrStart>("start_qr"),
-  pollQr: () => invoke<QrStatus>("poll_qr"),
+  appVersion: () => request<string>("/api/version"),
+  checkUpdate: () => request<UpdateInfo>("/api/check_update"),
+  loadSession: () => request<User | null>("/api/load_session"),
+  startQr: () => request<QrStart>("/api/start_qr", jsonBody("POST")),
+  pollQr: () => request<QrStatus>("/api/poll_qr"),
   startPassword: (username: string, password: string) =>
-    invoke<PasswordStart>("start_password", { username, password }),
-  refreshCaptcha: () => invoke<string>("refresh_captcha"),
-  requestWx: (captcha: string) => invoke<string>("request_wx", { captcha }),
+    request<PasswordStart>(
+      "/api/start_password",
+      jsonBody("POST", { username, password }),
+    ),
+  refreshCaptcha: () =>
+    request<string>("/api/refresh_captcha", jsonBody("POST")),
+  requestWx: (captcha: string) =>
+    request<string>("/api/request_wx", jsonBody("POST", { captcha })),
   submitWx: (captcha: string, wxCode: string) =>
-    invoke<User>("submit_wx", { captcha, wxCode }),
-  logout: () => invoke<void>("logout"),
-  getTerms: () => invoke<Term[]>("get_terms"),
+    request<User>("/api/submit_wx", jsonBody("POST", { captcha, wxCode })),
+  logout: () => request<void>("/api/logout", jsonBody("POST")),
+  getTerms: () => request<Term[]>("/api/terms"),
   getLessons: (termYear: string, term: string) =>
-    invoke<Lesson[]>("get_lessons", { termYear, term }),
+    request<Lesson[]>("/api/lessons" + query({ termYear, term })),
   getRecords: (termId: string, lessonId: string) =>
-    invoke<RecordItem[]>("get_records", { termId, lessonId }),
+    request<RecordItem[]>("/api/records" + query({ termId, lessonId })),
   getVideo: (resourceId: string) =>
-    invoke<VideoResource>("get_video", { resourceId }),
-  getSubtitle: (url: string) => invoke<string>("get_subtitle", { url }),
+    request<VideoResource>("/api/video" + query({ resourceId })),
+  getSubtitle: (url: string) =>
+    request<string>("/api/subtitle" + query({ url })),
 };
 
 export function errorText(e: unknown): string {

@@ -1,4 +1,4 @@
-# Rust / Tauri build output
+# Rust build output
 /target/
 **/target/
 **/*.exe

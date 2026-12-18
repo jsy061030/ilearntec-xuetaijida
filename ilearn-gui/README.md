@@ -1,6 +1,6 @@
-# 学在吉大桌面客户端（Tauri + Svelte）
+# 学在吉大 WebUI（Svelte 5）
 
-基于 `ilearn-core` 的桌面 GUI：登录、浏览学期/课程/录播、双路视频播放、VTT 字幕。
+`ilearn-desktop` 的前端：登录、浏览学期/课程/录播、双路视频播放、VTT 字幕。构建产物会被嵌入 Rust 二进制，由本地 Axum 服务托管，用系统默认浏览器访问。
 
 ## 功能
 
@@ -21,69 +21,72 @@
 
 ## 开发
 
+需要同时运行本地后端和 Vite 开发服务器：
+
 ```powershell
-cd E:\ilearntec\ilearn-gui
+# 终端 1：ilearn-desktop 后端（127.0.0.1:17890）
+cd ..\ilearn-desktop
+$env:ILEARN_NO_BROWSER = "1"
+cargo run
+
+# 终端 2：前端开发服务器
+cd ..\ilearn-gui
 npm install
-npm run tauri dev
+npm run dev
 ```
+
+打开 `http://127.0.0.1:1420`。Vite 会把 `/api` 和 `/media` 代理到 `127.0.0.1:17890`。
 
 ## 构建
 
 ```powershell
-npm run tauri build
+npm run build
 ```
 
-产物：
-
-```text
-src-tauri/target/release/ilearn-gui.exe
-```
-
-如果只需要可执行文件、不生成安装包：
-
-```powershell
-npx tauri build --no-bundle
-```
+产物在 `build/`，随后由 `ilearn-desktop` 的 `rust-embed` 嵌入。
 
 ## 目录
 
 ```text
 ilearn-gui/
   src/
-    lib/api.ts             # invoke 封装和 TS 类型
+    lib/api.ts             # fetch API 封装和 TS 类型
     routes/+page.svelte    # 登录 / 浏览 / 播放器
-  src-tauri/
-    src/lib.rs             # Tauri commands、状态、登录编排
-    src/proxy.rs           # 127.0.0.1 媒体代理（Cookie/Referer/Range）
-    tauri.conf.json
+  icons/                   # 应用图标（托盘、macOS、Linux、favicon 源）
+  scripts/set-version.mjs  # CI 注入版本号
   package.json
 ```
 
-## 后端命令
+## 后端接口
 
-| 命令 | 作用 |
-|------|------|
-| `load_session` | 加载本地会话并验证 `getUserByMid` |
-| `start_qr` | 生成二维码，返回 data URL |
-| `poll_qr` | 轮询扫码状态；成功后完成 SSO |
-| `start_password` | 提交密码；返回是否需要二次验证和验证码图片 |
-| `refresh_captcha` | 刷新图片验证码 |
-| `request_wx` | 触发企业微信验证码 |
-| `submit_wx` | 提交图片验证码 + 企业微信验证码 |
-| `logout` | 清空会话和缓存 |
-| `get_terms` | 学期列表 |
-| `get_lessons` | 课程列表 |
-| `get_records` | 录播列表 |
-| `get_proxy_base` | 返回本地媒体代理地址 |
-| `get_video` | `videoClassInfo`：两路 MP4 + 字幕 URL |
-| `get_subtitle` | 下载 VTT 文本（用于 Blob 字幕） |
+请求与前端同源，服务只监听 `127.0.0.1`，不做 token。
+
+| 方法与路径 | 作用 |
+|------------|------|
+| `GET /api/health` | 实例探测 |
+| `GET /api/version` | 当前版本号 |
+| `GET /api/check_update` | 检查 GitHub Release |
+| `GET /api/load_session` | 加载本地会话并验证 `getUserByMid` |
+| `POST /api/start_qr` | 生成二维码，返回 data URL |
+| `GET /api/poll_qr` | 轮询扫码状态；成功后完成 SSO |
+| `POST /api/start_password` | 提交密码；返回是否需要二次验证和验证码图片 |
+| `POST /api/refresh_captcha` | 刷新图片验证码 |
+| `POST /api/request_wx` | 触发企业微信验证码 |
+| `POST /api/submit_wx` | 提交图片验证码 + 企业微信验证码 |
+| `POST /api/logout` | 清空会话和缓存 |
+| `GET /api/terms` | 学期列表 |
+| `GET /api/lessons?termYear=&term=` | 课程列表 |
+| `GET /api/records?termId=&lessonId=` | 录播列表 |
+| `GET /api/video?resourceId=` | `videoClassInfo`：两路 MP4 + 字幕 URL |
+| `GET /api/subtitle?url=` | 下载 VTT 文本 |
+| `GET /media?url=` | 媒体代理，支持 Range / 206 |
 
 ## 媒体代理
 
-WebView 播放 `jwcmedia.jlu.edu.cn` 时，部分环境会因 Cookie、Referer 或跨域/PNA 限制失败。后端启动一个只监听 `127.0.0.1` 的媒体代理：
+浏览器播放 `jwcmedia.jlu.edu.cn` 时，可能因 Cookie、Referer 或跨域限制失败。后端提供与页面同源的媒体代理：
 
 ```text
-http://127.0.0.1:<port>/media?url=<encodeURIComponent(原始签名 URL)>
+/media?url=<encodeURIComponent(原始签名 URL)>
 ```
 
 代理会：
@@ -92,9 +95,8 @@ http://127.0.0.1:<port>/media?url=<encodeURIComponent(原始签名 URL)>
 - 固定 `Referer: https://ilearntec.jlu.edu.cn/` 和 `Origin`
 - 原样转发 `Range` / `If-Range`，支持 206 分段播放
 - 把 `application/octet-stream` 修正为 `video/mp4`
-- 返回 `Access-Control-Allow-Origin: *`
 
-前端 `<video>` 使用代理地址；复制按钮仍然复制原始签名 URL。
+前端 `<video>` 使用代理地址；复制字幕按钮仍然复制原始签名 URL。
 
 ## 登录与播放说明
 
@@ -116,7 +118,8 @@ CAS 密码/扫码
 ## 安全
 
 - 密码只用于当次登录，不写入磁盘。
-- 会话 Cookie 保存在 Tauri 应用缓存目录的 `session.json`，等同登录凭据，请勿分享。
+- 会话 Cookie 保存在 `ilearn-desktop` 系统缓存目录的 `session.json`，等同登录凭据，请勿分享。
+- 本地服务只监听 `127.0.0.1`，不暴露到局域网。
 - 视频/字幕 URL 带签名，不要公开传播。
 - 仅限个人学习使用，遵守吉林大学账号与课程资源规定。
 

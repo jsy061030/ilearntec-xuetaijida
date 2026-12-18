@@ -1,7 +1,7 @@
 //! 本地媒体代理。
 //!
-//! WebView 直接访问 jwcmedia 的签名 URL 时，部分环境下会缺少 Cookie/Referer，
-//! 或者被跨域策略拦截。这里用 127.0.0.1 上的本地代理转发请求：
+//! 浏览器直接访问 jwcmedia 的签名 URL 时，可能缺少 Cookie/Referer 或被跨域策略拦截。
+//! 这里通过本地服务转发请求：
 //! - 复用登录后的 Cookie Jar
 //! - 固定 Referer / Origin
 //! - 原样转发 Range，支持 206 分段播放
@@ -14,49 +14,22 @@ use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::Router;
-use reqwest::Client;
 use url::Url;
 
-#[derive(Clone)]
-struct ProxyState {
-    client: Client,
-}
-
-pub fn spawn(jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<String> {
-    let client = Client::builder()
-        .cookie_provider(jar)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()?;
-
-    let listener = tauri::async_runtime::block_on(async {
-        tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
-    })?;
-    let addr = listener.local_addr()?;
-
-    let app = Router::new()
-        .route("/media", get(media))
-        .with_state(ProxyState { client });
-
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            log::error!("媒体代理退出: {e:#}");
-        }
-    });
-
-    Ok(format!("http://127.0.0.1:{}", addr.port()))
-}
+use crate::server::AppState;
 
 fn allowed(url: &Url) -> bool {
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
     host.ends_with("jlu.edu.cn") || host.ends_with("fifedu.com")
 }
 
-async fn media(
-    State(state): State<ProxyState>,
+pub(crate) async fn media(
+    State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
@@ -71,12 +44,9 @@ async fn media(
     }
 
     let mut req = state
-        .client
+        .proxy_client
         .get(target.clone())
-        .header(
-            header::REFERER,
-            "https://ilearntec.jlu.edu.cn/",
-        )
+        .header(header::REFERER, "https://ilearntec.jlu.edu.cn/")
         .header(header::ORIGIN, "https://ilearntec.jlu.edu.cn")
         .header(
             header::USER_AGENT,
@@ -117,7 +87,7 @@ async fn media(
     }
 
     // 只设置一次 Content-Type：部分 jwcmedia 响应是 octet-stream，
-    // WebView 用它判断媒体类型会不积极，这里修正为 video/mp4。
+    // 浏览器用它判断媒体类型时不够积极，这里修正为 video/mp4。
     let content_type = upstream_headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -132,7 +102,7 @@ async fn media(
             "Content-Range, Accept-Ranges, Content-Length, Content-Type",
         )
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS");
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS");
 
     let body = Body::from_stream(upstream.bytes_stream());
     builder.body(body).unwrap_or_else(|_| {

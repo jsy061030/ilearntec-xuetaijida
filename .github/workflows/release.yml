@@ -26,31 +26,28 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
-            bundles: nsis
             msvc_arch: amd64
           - name: windows-arm64
             os: windows-latest
             target: aarch64-pc-windows-msvc
             rust_targets: aarch64-pc-windows-msvc
-            bundles: nsis
             msvc_arch: arm64
           - name: macos-universal
             os: macos-latest
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin x86_64-apple-darwin
-            bundles: dmg
             msvc_arch: ""
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             rust_targets: x86_64-unknown-linux-gnu
-            bundles: appimage
+            arch: x86_64
             msvc_arch: ""
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             rust_targets: aarch64-unknown-linux-gnu
-            bundles: appimage
+            arch: aarch64
             msvc_arch: ""
 
     steps:
@@ -97,7 +94,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ilearn-gui/src-tauri -> target
+          workspaces: ilearn-desktop -> target
           key: ${{ matrix.name }}
 
       - name: Install Linux dependencies
@@ -110,12 +107,12 @@ jobs:
             curl \
             wget \
             file \
-            libwebkit2gtk-4.1-dev \
+            pkg-config \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev \
             libxdo-dev \
-            libssl-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
             patchelf \
             libfuse2
 
@@ -125,46 +122,49 @@ jobs:
         run: npm ci
 
       - name: Set app version
+        shell: bash
+        run: node ilearn-gui/scripts/set-version.mjs "0.1.${{ github.run_number }}"
+
+      - name: Build frontend
         working-directory: ilearn-gui
         shell: bash
-        run: node scripts/set-version.mjs "0.1.${{ github.run_number }}"
+        run: npm run build
 
-      - name: Build Tauri app (Windows)
+      - name: Build desktop binary (Windows)
         if: runner.os == 'Windows'
-        working-directory: ilearn-gui
+        working-directory: ilearn-desktop
         shell: cmd
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Build Tauri app (macOS/Linux)
-        if: runner.os != 'Windows'
-        working-directory: ilearn-gui
+      - name: Build desktop binary (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "10.15"
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          npx tauri build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+          cargo build --release --manifest-path ilearn-desktop/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path ilearn-desktop/Cargo.toml --target x86_64-apple-darwin
 
-      - name: Stage artifacts
+      - name: Build desktop binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo build --release --manifest-path ilearn-desktop/Cargo.toml --target "${{ matrix.target }}"
+
+      - name: Package artifacts
         shell: bash
         run: |
           mkdir -p artifacts
-          TARGET="${{ matrix.target }}"
+          VERSION="0.1.${{ github.run_number }}"
           case "${{ matrix.name }}" in
             windows-*)
-              cp "ilearn-gui/src-tauri/target/$TARGET/release/bundle/nsis/"*.exe \
-                 "artifacts/ilearn-gui-${{ matrix.name }}.exe"
+              cp "ilearn-desktop/target/${{ matrix.target }}/release/ilearn-desktop.exe" \
+                 "artifacts/ilearn-desktop-${{ matrix.name }}.exe"
               ;;
             macos-*)
-              # Tauri 打完 DMG 后会清理中间的 .app；DMG 内已经包含 Universal .app。
-              cp "ilearn-gui/src-tauri/target/$TARGET/release/bundle/dmg/"*.dmg \
-                 "artifacts/ilearn-gui-${{ matrix.name }}.dmg"
+              bash scripts/package-macos.sh "$VERSION" artifacts
               ;;
             linux-*)
-              cp "ilearn-gui/src-tauri/target/$TARGET/release/bundle/appimage/"*.AppImage \
-                 "artifacts/ilearn-gui-${{ matrix.name }}.AppImage"
+              bash scripts/package-linux.sh "${{ matrix.arch }}" "${{ matrix.target }}" artifacts "$VERSION"
               ;;
           esac
           ls -lh artifacts
@@ -193,13 +193,13 @@ jobs:
           tag_name: v0.1.${{ github.run_number }}
           name: 学在吉大 v0.1.${{ github.run_number }}
           body: |
-            学在吉大桌面客户端自动构建。
+            学在吉大托盘版自动构建。
 
             - Commit: `${{ github.sha }}`
             - Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             包含：
-            - Windows x86_64 / ARM64 安装包（NSIS）
+            - Windows x86_64 / ARM64 可执行文件
             - macOS Universal 应用（DMG，内含 Universal .app）
             - Linux x86_64 / ARM64 AppImage
           files: release-assets/*

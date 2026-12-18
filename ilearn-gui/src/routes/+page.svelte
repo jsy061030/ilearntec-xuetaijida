@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     api,
     errorText,
@@ -14,8 +13,18 @@
     type VideoResource,
   } from "$lib/api";
 
+  type VideoLayout = "row" | "column";
+  interface Prefs {
+    termId?: string;
+    lessonId?: string;
+    recordId?: string;
+    layout?: VideoLayout;
+    subtitleSize?: number;
+    autoScroll?: boolean;
+  }
+  const PREFS_KEY = "ilearn.prefs.v1";
+
   let booting = $state(true);
-  let proxyBase = $state("");
   let appVersion = $state("");
   let updateInfo = $state<UpdateInfo | null>(null);
   let updateChecking = $state(false);
@@ -65,6 +74,8 @@
   let cues = $state<{ start: number; end: number; text: string }[]>([]);
   let activeCue = $state(-1);
   let autoScroll = $state(true);
+  let subtitleSize = $state(12);
+  let videoLayout = $state<VideoLayout>("row");
 
   let teacherEl = $state.raw<HTMLVideoElement | undefined>(undefined);
   let hdmiEl = $state.raw<HTMLVideoElement | undefined>(undefined);
@@ -98,12 +109,15 @@
   });
 
   onMount(() => {
+    const initial = readPrefs();
+    if (initial.layout === "column") videoLayout = "column";
+    if (typeof initial.subtitleSize === "number") {
+      subtitleSize = clampSubtitleSize(initial.subtitleSize);
+    }
+    if (initial.autoScroll === false) autoScroll = false;
+
+    window.addEventListener("keydown", onKeydown);
     (async () => {
-      try {
-        proxyBase = await api.getProxyBase();
-      } catch {
-        proxyBase = "";
-      }
       try {
         appVersion = await api.appVersion();
       } catch {
@@ -126,13 +140,106 @@
   });
 
   onDestroy(() => {
+    window.removeEventListener("keydown", onKeydown);
     stopQr();
   });
 
+  function readPrefs(): Prefs {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      const value = raw ? JSON.parse(raw) : null;
+      return value && typeof value === "object" ? (value as Prefs) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writePrefs(patch: Partial<Prefs>) {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...readPrefs(), ...patch }));
+    } catch {
+      /* 隐私模式或禁用存储时忽略 */
+    }
+  }
+
+  function clampSubtitleSize(value: number): number {
+    if (!Number.isFinite(value)) return 12;
+    return Math.min(20, Math.max(10, Math.round(value)));
+  }
+
+  function adjustSubtitleSize(delta: number) {
+    subtitleSize = clampSubtitleSize(subtitleSize + delta);
+    writePrefs({ subtitleSize });
+  }
+
+  function toggleAutoScroll() {
+    autoScroll = !autoScroll;
+    writePrefs({ autoScroll });
+  }
+
+  function toggleLayout() {
+    videoLayout = videoLayout === "row" ? "column" : "row";
+    writePrefs({ layout: videoLayout });
+  }
+
+  function isShortcutBlocked(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    return !!target.closest("input, textarea, select, button, a, video, [contenteditable='true']");
+  }
+
+  function onKeydown(event: KeyboardEvent) {
+    if (page !== "browse" || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isShortcutBlocked(event.target)) return;
+
+    if (event.code === "Space") {
+      const video = primaryVideo();
+      if (!video) return;
+      event.preventDefault();
+      if (video.paused) playBoth();
+      else pauseBoth();
+    } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
+      const video = primaryVideo();
+      if (!video) return;
+      event.preventDefault();
+      const delta = event.code === "ArrowRight" ? 5 : -5;
+      const upper = Number.isFinite(video.duration) ? video.duration : Infinity;
+      const target = Math.max(0, Math.min(upper, video.currentTime + delta));
+      for (const el of [teacherEl, hdmiEl]) {
+        if (!el) continue;
+        try {
+          el.currentTime = target;
+        } catch {
+          /* metadata not ready */
+        }
+      }
+      updateCue(target);
+    } else if (event.code === "KeyM") {
+      const video = primaryVideo();
+      if (!video) return;
+      event.preventDefault();
+      const next = !video.muted;
+      for (const el of [teacherEl, hdmiEl]) {
+        if (el) el.muted = next;
+      }
+    } else if (event.code === "KeyF") {
+      const video = primaryVideo();
+      if (!video) return;
+      event.preventDefault();
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined);
+      } else if (video.requestFullscreen) {
+        void video.requestFullscreen().catch(() => undefined);
+      }
+    }
+  }
+
+  function primaryVideo(): HTMLVideoElement | undefined {
+    return teacherEl ?? hdmiEl;
+  }
+
   function mediaSrc(url?: string | null): string {
     if (!url) return "";
-    if (!proxyBase) return url;
-    return `${proxyBase}/media?url=${encodeURIComponent(url)}`;
+    return `/media?url=${encodeURIComponent(url)}`;
   }
 
   function flash(text: string) {
@@ -165,10 +272,11 @@
 
   async function handleUpdateClick() {
     if (updateInfo?.hasUpdate && updateInfo.url) {
-      try {
-        await openUrl(updateInfo.url);
-      } catch (e) {
-        error = `打开更新页面失败：${errorText(e)}`;
+      const opened = window.open(updateInfo.url, "_blank");
+      if (opened) {
+        opened.opener = null;
+      } else {
+        error = "浏览器拦截了更新页面，请允许弹出窗口后重试";
       }
       return;
     }
@@ -199,10 +307,10 @@
     error = "";
     notice = "";
     stopQr();
-    await loadTerms();
+    await loadTerms(readPrefs());
   }
 
-  async function loadTerms() {
+  async function loadTerms(prefs: Prefs | null = null) {
     loadingTerms = true;
     browseError = "";
     terms = [];
@@ -217,7 +325,8 @@
     try {
       terms = await api.getTerms();
       if (terms.length > 0) {
-        await chooseTerm(terms[0]);
+        const remembered = prefs ? terms.find((t) => t.id === prefs.termId) : undefined;
+        await chooseTerm(remembered ?? terms[0], prefs);
       } else {
         browseError = "没有获取到学期";
       }
@@ -228,7 +337,7 @@
     }
   }
 
-  async function chooseTerm(term: Term) {
+  async function chooseTerm(term: Term, prefs: Prefs | null = null) {
     selectedTerm = term;
     selectedLesson = null;
     lessons = [];
@@ -241,7 +350,12 @@
     loadingLessons = true;
     try {
       lessons = await api.getLessons(term.year, term.num);
-      if (lessons.length > 0) await chooseLesson(lessons[0]);
+      if (lessons.length > 0) {
+        const remembered = prefs ? lessons.find((l) => l.id === prefs.lessonId) : undefined;
+        await chooseLesson(remembered ?? lessons[0], prefs);
+      } else {
+        writePrefs({ termId: term.id, lessonId: undefined, recordId: undefined });
+      }
     } catch (e) {
       browseError = errorText(e);
     } finally {
@@ -249,7 +363,7 @@
     }
   }
 
-  async function chooseLesson(lesson: Lesson) {
+  async function chooseLesson(lesson: Lesson, prefs: Prefs | null = null) {
     selectedLesson = lesson;
     records = [];
     selectedRecord = null;
@@ -260,6 +374,17 @@
     loadingRecords = true;
     try {
       records = await api.getRecords(selectedTerm.id, lesson.id);
+      writePrefs({
+        termId: selectedTerm.id,
+        lessonId: lesson.id,
+        recordId: undefined,
+      });
+      if (prefs?.recordId) {
+        const remembered = records.find(
+          (r) => r.id === prefs.recordId && r.resourceId,
+        );
+        if (remembered) void chooseRecord(remembered);
+      }
     } catch (e) {
       browseError = errorText(e);
     } finally {
@@ -275,6 +400,11 @@
 
   async function chooseRecord(record: RecordItem) {
     selectedRecord = record;
+    writePrefs({
+      termId: selectedTerm?.id,
+      lessonId: selectedLesson?.id,
+      recordId: record.id,
+    });
     clearVideo();
     const req = ++videoRequest;
     playerError = "";
@@ -881,7 +1011,7 @@
         </div>
       </div>
 
-      <button class="icon-btn" title="退出登录" onclick={logout}>
+      <button class="icon-btn" title="退出登录" aria-label="退出登录" onclick={logout}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path
             d="M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h4M16 17l5-5-5-5M21 12H9"
@@ -1028,6 +1158,15 @@
               <button class="stage-btn" onclick={playBoth}>双路播放</button>
               <button class="stage-btn" onclick={pauseBoth}>暂停</button>
               <button class="stage-btn" onclick={() => syncHdmi(true)}>HDMI 对齐</button>
+              {#if hdmi}
+                <button
+                  class="stage-btn"
+                  onclick={toggleLayout}
+                  title={videoLayout === "row" ? "切换为上下布局" : "切换为左右布局"}
+                >
+                  {videoLayout === "row" ? "上下布局" : "左右布局"}
+                </button>
+              {/if}
             </div>
           {/if}
         </div>
@@ -1039,7 +1178,11 @@
             <span>解析教师机位、HDMI 和字幕地址...</span>
           </div>
         {:else if video}
-          <div class:two-videos={!!hdmi} class="video-grid">
+          <div
+            class:two-videos={!!hdmi}
+            class:stacked={videoLayout === "column"}
+            class="video-grid"
+          >
             {#if teacher}
               <div class="video-card">
                 <div class="video-head">
@@ -1122,9 +1265,22 @@
               </div>
               <div class="subtitle-actions">
                 <button
-                  class="text-btn light"
-                  onclick={() => (autoScroll = !autoScroll)}
+                  class="text-btn light size-btn"
+                  onclick={() => adjustSubtitleSize(-1)}
+                  title="减小字幕字号"
+                  aria-label="减小字幕字号"
                 >
+                  A-
+                </button>
+                <button
+                  class="text-btn light size-btn"
+                  onclick={() => adjustSubtitleSize(1)}
+                  title="增大字幕字号"
+                  aria-label="增大字幕字号"
+                >
+                  A+
+                </button>
+                <button class="text-btn light" onclick={toggleAutoScroll}>
                   {autoScroll ? "跟随播放" : "已暂停跟随"}
                 </button>
                 {#if video?.phaseUrl}
@@ -1139,6 +1295,7 @@
                     class="cue-line"
                     class:active={index === activeCue}
                     data-cue={index}
+                    style={`font-size: ${subtitleSize}px`}
                     title={`跳转到 ${formatTime(cue.start)}`}
                     onclick={() => seekToCue(cue.start)}
                   >
@@ -1192,13 +1349,18 @@
                 <span class="dot muted"></span><span>无字幕</span>
               {/if}
             </div>
-            <div class="stage-actions">
-              {#if video?.phaseUrl}
-                <button class="text-btn light" onclick={() => copy(video?.phaseUrl)}>复制字幕地址</button>
-              {/if}
-              <button class="text-btn light" onclick={() => copy(selectedRecord?.resourceId)}>
-                复制 resourceId
-              </button>
+            <div class="stage-footer-right">
+              <span class="shortcut-hint" title="点击空白处后生效">
+                空格 播放 · ←/→ 5 秒 · F 全屏 · M 静音
+              </span>
+              <div class="stage-actions">
+                {#if video?.phaseUrl}
+                  <button class="text-btn light" onclick={() => copy(video?.phaseUrl)}>复制字幕地址</button>
+                {/if}
+                <button class="text-btn light" onclick={() => copy(selectedRecord?.resourceId)}>
+                  复制 resourceId
+                </button>
+              </div>
             </div>
           </div>
         {:else}
@@ -1796,12 +1958,18 @@
   }
 
   .app-shell {
+    width: 100%;
+    max-width: 1920px;
+    margin: 0 auto;
     min-height: 100vh;
     display: flex;
     flex-direction: column;
     background: var(--bg);
   }
   .appbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
     height: 64px;
     flex: none;
     display: flex;
@@ -1810,6 +1978,7 @@
     padding: 0 18px;
     background: var(--surface);
     border-bottom: 1px solid var(--line);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.04);
   }
   .appbar-brand {
     display: flex;
@@ -1986,6 +2155,21 @@
     padding: 14px 18px 18px;
     height: calc(100vh - 64px);
     transition: grid-template-columns 0.2s ease;
+  }
+  .stage {
+    box-shadow: 0 20px 48px rgba(2, 6, 23, 0.14);
+  }
+  .stage::-webkit-scrollbar-thumb,
+  .subtitle-scroll::-webkit-scrollbar-thumb {
+    background: #334155;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  .stage::-webkit-scrollbar-thumb:hover,
+  .subtitle-scroll::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+    border: 3px solid transparent;
+    background-clip: content-box;
   }
   .workspace.collapsed {
     grid-template-columns: 78px 348px minmax(0, 1fr);
@@ -2335,10 +2519,12 @@
     background: #111a2e;
     color: #cbd5e1;
     font-size: 11px;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
   .stage-btn:hover {
     background: #172036;
-    border-color: #334155;
+    border-color: #3b4a63;
+    color: #f1f5f9;
   }
   .stage-loading,
   .stage-empty {
@@ -2400,6 +2586,12 @@
   }
   .video-grid.two-videos {
     grid-template-columns: 1fr 1fr;
+  }
+  .video-grid.stacked {
+    grid-template-columns: 1fr;
+  }
+  .video-grid.stacked .video-card video {
+    max-height: 420px;
   }
   .video-card {
     min-width: 0;
@@ -2472,9 +2664,10 @@
   }
   .subtitle-head {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 10px;
+    gap: 8px 10px;
     padding: 8px 10px;
     border-bottom: 1px solid #1e293b;
   }
@@ -2494,8 +2687,16 @@
   }
   .subtitle-actions {
     display: flex;
+    align-items: center;
     gap: 4px;
     flex: none;
+  }
+  .subtitle-actions .size-btn {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 10px;
+    letter-spacing: 0;
+    padding: 2px 5px;
+    border: 1px solid rgba(148, 163, 184, 0.18);
   }
   .subtitle-scroll {
     position: relative;
@@ -2515,8 +2716,9 @@
     padding: 6px 8px;
     border-radius: 6px;
     color: #94a3b8;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.65;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
   }
   .cue-line:hover {
     background: #111a2e;
@@ -2587,7 +2789,23 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+  }
+  .stage-footer-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin-left: auto;
+  }
+  .shortcut-hint {
+    color: #475569;
+    font-size: 10px;
+    white-space: nowrap;
+    letter-spacing: 0.01em;
+    cursor: default;
   }
   .subtitle-state {
     display: flex;
@@ -2638,9 +2856,18 @@
     }
   }
 
+  @media (max-width: 1400px) {
+    .shortcut-hint {
+      display: none;
+    }
+  }
+
   @media (max-width: 1180px) {
     .workspace {
       grid-template-columns: 250px 310px minmax(0, 1fr);
+    }
+    .workspace.collapsed {
+      grid-template-columns: 78px 310px minmax(0, 1fr);
     }
     .video-grid.two-videos {
       grid-template-columns: 1fr;
@@ -2650,6 +2877,212 @@
     }
     .term-picker select {
       max-width: 300px;
+    }
+  }
+
+  @media (max-width: 1024px) {
+    .appbar {
+      gap: 10px;
+      padding: 0 12px;
+    }
+    .appbar-divider,
+    .rail-btn,
+    .connection,
+    .user-text {
+      display: none;
+    }
+    .user-chip {
+      padding-left: 8px;
+    }
+    .workspace,
+    .workspace.collapsed {
+      grid-template-columns: 72px 280px minmax(0, 1fr);
+      gap: 10px;
+      padding: 10px 12px 12px;
+    }
+    .workspace:not(.collapsed) .course-rail {
+      align-items: stretch;
+    }
+    .course-rail .rail-copy,
+    .course-rail .search-box,
+    .course-rail .course-copy,
+    .course-rail .chev,
+    .course-rail .rail-foot,
+    .course-rail .count-pill {
+      display: none;
+    }
+    .course-rail .rail-head {
+      padding: 14px 8px;
+      justify-content: center;
+    }
+    .course-rail .course-list {
+      padding: 0 8px 8px;
+      align-items: center;
+    }
+    .course-rail .course-item {
+      width: 100%;
+      justify-content: center;
+      padding: 9px;
+    }
+    .course-rail .course-avatar {
+      width: 38px;
+      height: 38px;
+    }
+    .term-picker select {
+      max-width: 260px;
+    }
+    .stage {
+      padding: 14px;
+    }
+  }
+
+  @media (max-width: 860px) {
+    .login-screen {
+      padding: 18px;
+    }
+    .login-card {
+      grid-template-columns: 1fr;
+      width: min(480px, 100%);
+      min-height: auto;
+      border-radius: 22px;
+    }
+    .login-brand {
+      display: none;
+    }
+    .login-panel {
+      padding: 28px 26px 22px;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .appbar {
+      height: 58px;
+    }
+    .appbar-brand > div:last-child {
+      display: none;
+    }
+    .term-picker {
+      flex: 1;
+      min-width: 0;
+    }
+    .term-picker select {
+      width: 100%;
+      max-width: none;
+      min-width: 0;
+    }
+    .appbar-spacer {
+      display: none;
+    }
+    .user-chip {
+      border-left: 0;
+      padding-left: 0;
+    }
+    .page-alert {
+      margin: 8px 10px 0;
+    }
+    .workspace,
+    .workspace.collapsed {
+      display: flex;
+      flex-direction: column;
+      height: auto;
+      min-height: 0;
+      gap: 10px;
+      padding: 10px;
+    }
+    .course-rail {
+      flex: none;
+      max-height: 330px;
+    }
+    .record-panel {
+      flex: none;
+      max-height: 370px;
+    }
+    .stage {
+      flex: none;
+      min-height: 480px;
+      overflow: visible;
+      padding: 14px;
+    }
+    .stage-empty,
+    .stage-loading {
+      min-height: 340px;
+    }
+    /* 窄屏采用纵向排列，恢复课程栏的完整信息而不是强制缩成图标栏。 */
+    .course-rail .rail-copy {
+      display: block;
+    }
+    .course-rail .search-box {
+      display: flex;
+    }
+    .course-rail .course-copy {
+      display: flex;
+    }
+    .course-rail .chev {
+      display: inline;
+    }
+    .course-rail .rail-foot {
+      display: flex;
+    }
+    .course-rail .count-pill {
+      display: grid;
+    }
+    .course-rail .rail-head {
+      padding: 14px 14px 10px;
+      justify-content: space-between;
+    }
+    .course-rail .course-list {
+      padding: 0 8px 8px;
+      align-items: stretch;
+    }
+    .course-rail .course-item {
+      justify-content: flex-start;
+      padding: 8px 9px;
+    }
+    .course-rail .course-avatar {
+      width: 32px;
+      height: 32px;
+    }
+    .video-card video,
+    .video-grid.stacked .video-card video {
+      max-height: none;
+    }
+    .stage-head {
+      flex-wrap: wrap;
+    }
+    .stage-tools {
+      justify-content: flex-start;
+    }
+    .stage-info {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 560px) {
+    .term-picker > span {
+      display: none;
+    }
+    .version-chip {
+      padding: 0 8px;
+    }
+    .login-screen {
+      padding: 10px;
+    }
+    .login-panel {
+      padding: 22px 18px 18px;
+    }
+    .login-head h2 {
+      font-size: 22px;
+    }
+    .qr-frame {
+      width: 204px;
+      height: 204px;
+    }
+    .video-head small {
+      display: none;
+    }
+    .subtitle-actions {
+      width: 100%;
+      justify-content: flex-start;
     }
   }
 </style>
