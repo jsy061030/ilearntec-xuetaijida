@@ -36,6 +36,10 @@ Categories=AudioVideo;Education;
 StartupNotify=false
 DESKTOP
 
+# AppDir 规范要求根目录也放置 .desktop 和图标，appimagetool 会优先读取它们。
+cp "$APPDIR/usr/share/applications/ilearn-desktop.desktop" "$APPDIR/ilearn-desktop.desktop"
+cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/ilearn-desktop.png" "$APPDIR/ilearn-desktop.png"
+
 cat > "$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
