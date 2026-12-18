@@ -110,6 +110,7 @@ struct RecordsQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct VideoQuery {
     resource_id: String,
 }
